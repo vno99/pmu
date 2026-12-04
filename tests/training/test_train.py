@@ -11,11 +11,13 @@ import pandas as pd
 import pytest
 
 from training.train import (
+    ablation_cols,
     build_group,
     delta_ndcg,
     filter_complete_odds,
     model_ndcg,
     odds_baseline_ndcg,
+    run_benchmark,
     split_temporal,
 )
 
@@ -88,7 +90,7 @@ def test_build_group_sizes():
 
 def test_split_temporal_partitions_by_date():
     rows = []
-    for d, n in [("2024-06-01", 2), ("2025-03-01", 2), ("2025-09-01", 2)]:
+    for d, n in [("2025-06-01", 2), ("2026-03-01", 2), ("2026-09-01", 2)]:
         for i in range(n):
             rows.append({"race_id": f"{d}-{i}", "course_date": d, "relevance_score": 5 - i,
                          "market_implied_prob": 0.5 - 0.1 * i, "pred_score": 0.0})
@@ -96,8 +98,144 @@ def test_split_temporal_partitions_by_date():
 
     train, valid, test = split_temporal(df)
 
-    assert train["course_date"].max() < "2025-01-01"
-    assert valid["course_date"].min() >= "2025-01-01"
-    assert valid["course_date"].max() < "2025-07-01"
-    assert test["course_date"].min() >= "2025-07-01"
+    assert train["course_date"].max() < "2026-01-01"
+    assert valid["course_date"].min() >= "2026-01-01"
+    assert valid["course_date"].max() < "2026-07-01"
+    assert test["course_date"].min() >= "2026-07-01"
     assert len(train) + len(valid) + len(test) == len(df)
+
+
+# ---------------------------------------------------------------------------
+# Task 5 : ablation, benchmark multi-algo
+# ---------------------------------------------------------------------------
+
+# Toutes les features marché/dérivées présentes dans le feature store v3 et
+# dans la liste `market_cols` du v5. L'ablation doit TOUTES les retirer.
+_MARKET_FEATURES = [
+    "participant_cote_directe",
+    "participant_cote_reference",
+    "participant_est_favori",
+    "race_avg_odds",
+    "rel_odds_vs_race",
+    "market_implied_prob",
+    "market_rank",
+    "delta_implied_prob_vs_winrate",
+    "form_minus_market_rank",
+]
+
+# Features orthogonales (sport / forme / musique) qui doivent SURVIVRE.
+_ORTHOGONAL_FEATURES = [
+    "horse_avg_finish_last3",
+    "horse_avg_finish_last5",
+    "driver_win_rate_last20",
+    "trainer_win_rate_last20",
+    "music_top3_rate_last10",
+    "form_rank",
+    "participant_num_pmu",
+    "course_distance",
+]
+
+
+def test_ablation_removes_all_market_features():
+    feature_cols = _ORTHOGONAL_FEATURES + _MARKET_FEATURES
+
+    kept = ablation_cols(feature_cols)
+
+    # Aucune colonne marché ne subsiste (cotes, proba implicite, déviations).
+    for col in kept:
+        low = col.lower()
+        assert not low.startswith("market_")
+        assert not low.startswith("cote")
+        assert "cote" not in low
+        assert "odds" not in low
+        assert "implied" not in low
+        assert "favori" not in low
+        assert col not in ("market_rank", "form_minus_market_rank",
+                           "delta_implied_prob_vs_winrate")
+
+    # Les features orthogonales sont conservées.
+    for col in _ORTHOGONAL_FEATURES:
+        assert col in kept
+
+    # L'ablation retire au moins toutes les features marché fournies.
+    assert set(_MARKET_FEATURES).isdisjoint(set(kept))
+
+
+def _benchmark_df():
+    """Jeu synthétique multi-courses avec cotes prédisant l'ordre réel.
+
+    Baseline NDCG@1 élevée ; les features orthogonales encodent aussi l'ordre
+    pour que le modèle puisse apprendre un delta >= 0 sans dépendre des cotes.
+    """
+    rng = np.random.default_rng(0)
+    rows = []
+    # Répartit les courses sur train / valid / test (split 2026) pour que le
+    # fit LGBM ait des données d'entraînement et un test non vide.
+    dates = (["2025-06-%02d" % (r + 1) for r in range(2)]
+             + ["2026-03-%02d" % (r + 1) for r in range(2)]
+             + ["2026-09-%02d" % (r + 1) for r in range(2)])
+    for r in range(6):
+        race = f"R{r}"
+        date = dates[r]
+        # 4 partants ; relevance décroissante avec l'ordre d'arrivée.
+        for i in range(4):
+            implied = 0.40 - 0.10 * i
+            rows.append({
+                "race_id": race,
+                "horse_id": r * 10 + i,
+                "course_date": date,
+                "relevance_score": 4 - i,
+                "participant_ordre_arrivee": i + 1,
+                "is_top_3": 1 if i < 3 else 0,
+                "market_implied_prob": implied,
+                "participant_cote_directe": 1.0 / implied,
+                "participant_cote_reference": None,
+                "participant_est_favori": 1 if i == 0 else 0,
+                "race_avg_odds": 3.0,
+                "rel_odds_vs_race": 0.1 * (2 - i),
+                "market_rank": i + 1,
+                "form_rank": i + 1,
+                "delta_implied_prob_vs_winrate": 0.05 * (2 - i),
+                "form_minus_market_rank": 0,
+                "horse_avg_finish_last3": float(4 - i),
+                "horse_avg_finish_last5": float(4 - i),
+                "driver_win_rate_last20": 0.3 - 0.05 * i,
+                "trainer_win_rate_last20": 0.3 - 0.05 * i,
+                "music_top3_rate_last10": 0.5 - 0.1 * i,
+                "participant_num_pmu": i + 1,
+                "course_distance": 2000,
+            })
+    df = pd.DataFrame(rows)
+    # Bruit déterministe pour éviter un fit parfaitement trivial.
+    df["horse_avg_finish_last3"] += rng.normal(0, 0.01, len(df))
+    return df
+
+
+def test_run_benchmark_returns_delta_per_algo():
+    df = _benchmark_df()
+
+    bench = run_benchmark(df, algos=("lgbm",))
+
+    # DataFrame indexé par algo, avec une colonne delta_ndcg_1.
+    assert isinstance(bench, pd.DataFrame)
+    assert "delta_ndcg_1" in bench.columns
+    assert "ndcg_1" in bench.columns
+    assert "baseline_ndcg_1" in bench.columns
+    assert list(bench.index) == ["lgbm"]
+    # Le bras ablation est présent (delta sans features marché).
+    assert "ablation_delta_ndcg_1" in bench.columns
+    # LGBM est disponible dans l'environnement de test.
+    assert bench.loc["lgbm", "status"] == "ok"
+    assert np.isfinite(bench.loc["lgbm", "delta_ndcg_1"])
+
+
+def test_run_benchmark_degrades_when_algo_unavailable():
+    df = _benchmark_df()
+
+    # « catboost » n'est pas installé : le benchmark ne doit pas crasher et doit
+    # marquer l'algo « unavailable » tout en continuant avec LGBM.
+    bench = run_benchmark(df, algos=("lgbm", "catboost"))
+
+    assert set(bench.index) == {"lgbm", "catboost"}
+    assert bench.loc["catboost", "status"] == "unavailable"
+    assert bench.loc["lgbm", "status"] == "ok"

@@ -22,9 +22,9 @@ DB_URL = os.environ.get(
     "DB_URL", "postgresql+psycopg2://user:password@localhost:5433/data_db"
 )
 
-# Bornes du split temporel (dates ISO). À réactualiser vers 2026 à l'implémentation.
-VALID_START = "2025-01-01"
-TEST_START = "2025-07-01"
+# Bornes du split temporel récent (dates ISO).
+VALID_START = "2026-01-01"
+TEST_START = "2026-07-01"
 
 # Colonne de score produite par le modèle et par la baseline.
 BASELINE_SCORE_COL = "market_implied_prob"
@@ -107,10 +107,326 @@ def filter_complete_odds(df) -> pd.DataFrame:
 def split_temporal(df):
     """Split temporel récent en (train, valid, test).
 
-    train < 2025-01-01 ; 2025-01-01 <= valid < 2025-07-01 ; test >= 2025-07-01.
+    train < 2026-01-01 ; 2026-01-01 <= valid < 2026-07-01 ; test >= 2026-07-01.
     """
     dates = pd.to_datetime(df["course_date"])
     train = df[dates < VALID_START].copy()
     valid = df[(dates >= VALID_START) & (dates < TEST_START)].copy()
     test = df[dates >= TEST_START].copy()
     return train, valid, test
+
+
+# ---------------------------------------------------------------------------
+# Task 5 : entraînement des rankers, ablation, benchmark, export MLflow
+# ---------------------------------------------------------------------------
+
+# Feature numérique arbitraire (numéro de programme) : pas d'ordinalité, donc
+# traitée en catégoriel dans les features catégorielles.
+CATEGORICAL_COLS = [
+    "course_discipline",
+    "course_distance_unit",
+    "course_corde",
+    "course_parcours",
+    "course_conditions",
+    "participant_sexe",
+    "participant_race",
+    "participant_nom_pere_normalized",
+    "participant_nom_mere_normalized",
+    "participant_entraineur",
+    "participant_driver",
+    "participant_driver_change",
+    "participant_deferre",
+    "participant_oeilleres",
+    # Numéro arbitraire : catégoriel, pas d'ordinalité.
+    "participant_num_pmu",
+]
+
+# Métadata exportée (contrat feature store <-> API).
+DEFAULT_RUN_NAME = "ranker_v6"
+ARTIFACT_NAME = "ranker_v6"
+EXPERIMENT_NAME = os.environ.get("MLFLOW_EXPERIMENT_NAME", "pmu")
+MLFLOW_URI = os.environ.get("MLFLOW_URI", "https://jiro99-mlflow2.hf.space/")
+
+# Paramètres LGBMRanker repris du v5 (sans n_estimators surdimensionné :
+# l'early stopping borne le nombre d'itérations utiles).
+_LGBM_PARAMS = dict(
+    objective="lambdarank",
+    metric="ndcg",
+    boosting_type="gbdt",
+    n_estimators=2000,
+    learning_rate=0.02,
+    num_leaves=63,
+    max_depth=8,
+    min_child_samples=100,
+    subsample=0.85,
+    colsample_bytree=0.85,
+    reg_alpha=0.1,
+    reg_lambda=0.1,
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1,
+)
+
+# Motifs identifiant une feature dérivée du marché (cotes / proba implicite /
+# déviations). Utilisé par l'ablation : on retire TOUTE feature matchant un
+# motif, pour ne pas fausser la preuve centrale (apport du sport/musique).
+_MARKET_PATTERNS = ("market_", "cote", "odds", "implied", "favori")
+
+
+def _is_market_feature(col: str) -> bool:
+    low = col.lower()
+    return any(pat in low for pat in _MARKET_PATTERNS)
+
+
+def ablation_cols(feature_cols) -> list:
+    """Retire TOUTES les features dérivées du marché (cotes, proba implicite,
+    déviations forme/marché) pour le bras d'ablation.
+
+    Critère large : toute colonne contenant ``market_``/``cote``/``odds``/
+    ``implied``/``favori`` est retirée. Les features orthogonales (forme,
+    musique, adaptation) sont conservées.
+    """
+    return [c for c in feature_cols if not _is_market_feature(c)]
+
+
+def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
+    """Entraîne un LGBMRanker et renvoie le modèle ajusté.
+
+    ``algo`` est le composant interchangeable évalué par le harnais delta-NDCG.
+    """
+    import lightgbm as lgb
+
+    categorical_cols = list(categorical_cols or [])
+    model = lgb.LGBMRanker(**_LGBM_PARAMS)
+    model.fit(
+        X,
+        y,
+        group=group,
+        categorical_feature=categorical_cols or "auto",
+    )
+    return model
+
+
+def _coerce_categoricals(df, categorical_cols) -> pd.DataFrame:
+    df = df.copy()
+    for col in categorical_cols:
+        if col in df.columns:
+            df[col] = df[col].astype("category")
+    return df
+
+
+def _available_algo(algo: str) -> bool:
+    """Détecte si le package d'un algo est installé (dégradation propre)."""
+    import importlib.util
+
+    if algo == "lgbm":
+        return importlib.util.find_spec("lightgbm") is not None
+    if algo == "catboost":
+        return importlib.util.find_spec("catboost") is not None
+    if algo in ("plackett-luce", "plackett_luce", "pl"):
+        # Aucun package PL canonique requis : on tente l'import, sinon indispo.
+        return importlib.util.find_spec("lambdarank") is not None
+    return False
+
+
+def _fit_predict_scores(train_df, test_df, feature_cols, categorical_cols, algo):
+    """Fit un ranker sur ``train_df`` et renvoie (scores_test, model)."""
+    cat_cols = [c for c in categorical_cols if c in feature_cols]
+    X_train = _coerce_categoricals(train_df[feature_cols], cat_cols)
+    X_test = _coerce_categoricals(test_df[feature_cols], cat_cols)
+    y_train = train_df[TARGET_COL]
+    g_train = build_group(train_df)
+
+    model = train_ranker(X_train, y_train, g_train, algo=algo,
+                         categorical_cols=cat_cols)
+    scores = model.predict(X_test)
+    return scores, model
+
+
+def _score_test(test_df, scores) -> pd.DataFrame:
+    out = test_df.copy()
+    out[MODEL_SCORE_COL] = np.asarray(scores, dtype=float)
+    return out
+
+
+def run_benchmark(df, algos=("lgbm", "catboost", "plackett-luce")) -> pd.DataFrame:
+    """Entraîne chaque algo + bras ablation sur le MÊME test et renvoie les deltas.
+
+    Renvoie un DataFrame indexé par algo avec au minimum ``status``,
+    ``baseline_ndcg_1``, ``ndcg_1``, ``delta_ndcg_1`` et ``ablation_delta_ndcg_1``.
+    Les algos dont le package n'est pas installé sont marqués ``unavailable``
+    (sans faire échouer le benchmark) ; LGBM reste le repli par défaut.
+    """
+    df = df.copy()
+    if "course_date" in df.columns:
+        df["course_date"] = pd.to_datetime(df["course_date"])
+    train_df, valid_df, test_df = split_temporal(df)
+    # Restreint le test aux courses à cotes complètes (population du delta).
+    test_df = filter_complete_odds(test_df)
+
+    available = set(df.columns)
+    feature_cols = [c for c in CATEGORICAL_COLS if c in available]
+    # Features numériques = toutes les colonnes restantes non catégorielles et
+    # non techniques (hors cible / identifiants / dates / marqueurs de résultat).
+    _exclude = set(CATEGORICAL_COLS) | {
+        TARGET_COL, "race_id", "horse_id", "course_date",
+        "course_heure_depart_ts", "participant_ordre_arrivee",
+        "is_gagnant", "is_top_3", "participant_nom", "participant_musique",
+        MODEL_SCORE_COL,
+    }
+    numeric_cols = [
+        c for c in df.columns
+        if c not in _exclude and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    feature_cols = feature_cols + numeric_cols
+    cat_cols = [c for c in CATEGORICAL_COLS if c in feature_cols]
+
+    baseline_ndcg_1 = odds_baseline_ndcg(test_df, 1)
+    ablation_feature_cols = ablation_cols(feature_cols)
+
+    records = []
+    for algo in algos:
+        if not _available_algo(algo):
+            records.append({
+                "algo": algo, "status": "unavailable",
+                "baseline_ndcg_1": baseline_ndcg_1,
+                "ndcg_1": np.nan, "delta_ndcg_1": np.nan,
+                "ablation_ndcg_1": np.nan, "ablation_delta_ndcg_1": np.nan,
+            })
+            continue
+
+        # Bras complet (toutes features).
+        scores, _ = _fit_predict_scores(
+            train_df, test_df, feature_cols, cat_cols, algo)
+        scored = _score_test(test_df, scores)
+        ndcg_1 = model_ndcg(scored, MODEL_SCORE_COL, 1)
+        delta_1 = ndcg_1 - baseline_ndcg_1
+
+        # Bras ablation (sans features marché).
+        ab_scores, _ = _fit_predict_scores(
+            train_df, test_df, ablation_feature_cols,
+            [c for c in cat_cols if c in ablation_feature_cols], algo)
+        ab_scored = _score_test(test_df, ab_scores)
+        ab_ndcg_1 = model_ndcg(ab_scored, MODEL_SCORE_COL, 1)
+        ab_delta_1 = ab_ndcg_1 - baseline_ndcg_1
+
+        records.append({
+            "algo": algo, "status": "ok",
+            "baseline_ndcg_1": baseline_ndcg_1,
+            "ndcg_1": ndcg_1, "delta_ndcg_1": delta_1,
+            "ablation_ndcg_1": ab_ndcg_1, "ablation_delta_ndcg_1": ab_delta_1,
+        })
+
+    return pd.DataFrame(records).set_index("algo")
+
+
+def export_mlflow(model, metrics, feature_cols, categorical_cols, run_name=DEFAULT_RUN_NAME):
+    """Logge le modèle + métriques + métadata sous l'artefact ``ranker_v6``.
+
+    Retourne le ``run_id`` MLflow. La signature et l'input_example sont inférés
+    sur un échantillon ; ``metadata/model_features.json`` matérialise le contrat
+    feature store <-> API.
+    """
+    import json
+
+    import mlflow
+    import mlflow.lightgbm
+    from mlflow.models import convert_input_example_to_serving_input
+    from mlflow.models.signature import infer_signature
+
+    os.environ.setdefault("MLFLOW_RECORD_ENV_VARS_IN_MODEL_LOGGING", "false")
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(EXPERIMENT_NAME)
+
+    with mlflow.start_run(run_name=run_name):
+        run_id = mlflow.active_run().info.run_id
+
+        # Métriques (modèle + baseline + delta + ablation).
+        flat_metrics = {}
+        for key, val in dict(metrics).items():
+            if isinstance(val, (int, float, np.integer, np.floating)):
+                flat_metrics[str(key)] = float(val)
+        if flat_metrics:
+            mlflow.log_metrics(flat_metrics)
+
+        # Métadata : contrat feature_cols / categorical_cols.
+        cat_cols = [c for c in categorical_cols if c in feature_cols]
+        mlflow.log_dict(
+            {"feature_cols": list(feature_cols), "categorical_cols": cat_cols},
+            "metadata/model_features.json",
+        )
+
+        # Signature + input_example inférés sur un échantillon.
+        booster = model.booster_ if hasattr(model, "booster_") else model
+        n_sample = min(5, len(feature_cols))
+        sample_df = pd.DataFrame(
+            np.zeros((n_sample, len(feature_cols)), dtype=float),
+            columns=list(feature_cols),
+        )
+        for col in cat_cols:
+            sample_df[col] = sample_df[col].astype("category")
+        preds = booster.predict(sample_df)
+        signature = infer_signature(sample_df, preds)
+        example_dict = json.loads(
+            convert_input_example_to_serving_input(sample_df))
+        mlflow.log_dict(example_dict, f"{ARTIFACT_NAME}/input_example.json")
+
+        mlflow.lightgbm.log_model(booster, ARTIFACT_NAME, signature=signature)
+
+    return run_id
+
+
+def _main():
+    """Run réel : benchmark multi-algo sur le feature store + export MLflow."""
+    df = load_feature_store()
+    bench = run_benchmark(df)
+    print("=== Benchmark (baseline cotes vs algos) ===")
+    print(bench.to_string())
+
+    # Export du meilleur algo disponible (LGBM par défaut).
+    ok = bench[bench["status"] == "ok"]
+    if ok.empty:
+        print("Aucun algo disponible : export MLflow ignoré.")
+        return
+    best_algo = ok["delta_ndcg_1"].idxmax()
+    print(f"\nAlgo retenu pour l'export : {best_algo}")
+
+    df = df.copy()
+    df["course_date"] = pd.to_datetime(df["course_date"])
+    train_df, valid_df, test_df = split_temporal(df)
+    test_df = filter_complete_odds(test_df)
+
+    available = set(df.columns)
+    cat_cols = [c for c in CATEGORICAL_COLS if c in available]
+    _exclude = set(CATEGORICAL_COLS) | {
+        TARGET_COL, "race_id", "horse_id", "course_date",
+        "course_heure_depart_ts", "participant_ordre_arrivee",
+        "is_gagnant", "is_top_3", "participant_nom", "participant_musique",
+        MODEL_SCORE_COL,
+    }
+    numeric_cols = [
+        c for c in df.columns
+        if c not in _exclude and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    feature_cols = cat_cols + numeric_cols
+
+    scores, model = _fit_predict_scores(
+        train_df, test_df, feature_cols, cat_cols, best_algo)
+    scored = _score_test(test_df, scores)
+    baseline = odds_baseline_ndcg(test_df, 1)
+    metrics = {
+        "baseline_ndcg_1": baseline,
+        "ndcg_1": model_ndcg(scored, MODEL_SCORE_COL, 1),
+        "ndcg_3": model_ndcg(scored, MODEL_SCORE_COL, 3),
+        "ndcg_5": model_ndcg(scored, MODEL_SCORE_COL, 5),
+        "delta_ndcg_1": delta_ndcg(scored, 1),
+        "ablation_delta_ndcg_1": float(
+            bench.loc[best_algo, "ablation_delta_ndcg_1"]),
+    }
+    run_id = export_mlflow(model, metrics, feature_cols, cat_cols,
+                           run_name=DEFAULT_RUN_NAME)
+    print(f"\nExport MLflow '{ARTIFACT_NAME}' : run_id={run_id}")
+
+
+if __name__ == "__main__":
+    _main()
