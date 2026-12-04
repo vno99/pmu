@@ -210,3 +210,10 @@ __marimo__/
 # dbt
 dbt/pmu/logs/
 
+# Training — notebooks d'expérimentation et artefacts générés (sorties MLflow/CSV)
+training/pred_v*.ipynb
+training/predictions_ranker_*.csv
+training/metrics_ranker_*.csv
+training/feature_importance_ranker_*.csv
+training/top20_importance*.csv
+

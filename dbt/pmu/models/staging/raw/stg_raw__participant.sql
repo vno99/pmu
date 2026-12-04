@@ -75,8 +75,13 @@ SELECT
     (participant -> 'gainsParticipant' ->> 'gainsPlace')::bigint AS participant_gains_place,
     (participant -> 'gainsParticipant' ->> 'gainsAnneeEnCours')::bigint AS participant_gains_annee_en_cours,
     (participant -> 'gainsParticipant' ->> 'gainsAnneePrecedente')::bigint AS participant_gains_annee_precedente,
-    (participant -> 'dernierRapportDirect' ->> 'rapport')::numeric AS participant_cote_directe,
-    (participant -> 'dernierRapportReference' ->> 'rapport')::numeric AS participant_cote_reference,
+    -- L'API PMU renvoie `rapport = 0.0` comme sentinelle « cote non publiée »
+    -- (fréquent sur `SIMPLE_GAGNANT_INTERNATIONAL` : la cote d'ouverture n'est pas
+    -- encore publiée). On la convertit en NULL pour ne pas injecter un faux
+    -- signal « imbattable » dans les features du modèle (participant_cote_directe
+    -- est la feature n°1 en importance du ranker v5) ni polluer race_avg_odds.
+    NULLIF((participant -> 'dernierRapportDirect' ->> 'rapport')::numeric, 0) AS participant_cote_directe,
+    NULLIF((participant -> 'dernierRapportReference' ->> 'rapport')::numeric, 0) AS participant_cote_reference,
     (participant -> 'dernierRapportDirect' ->> 'favoris')::boolean AS participant_est_favori,
     participant AS participant_json
 
