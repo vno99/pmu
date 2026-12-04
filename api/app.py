@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI):
     if not run:
         raise ValueError(f"Run MLFlow inexistant : {RUN_ID}")
 
-    app.state.model = mlflow.lightgbm.load_model(f"runs:/{RUN_ID}/ranker_v5_hybrid")
+    app.state.model = mlflow.lightgbm.load_model(f"runs:/{RUN_ID}/ranker_v6")
     model_features_uri = f"runs:/{RUN_ID}/metadata/model_features.json"
     app.state.metadata = mlflow.artifacts.load_dict(model_features_uri)
     app.state.engine = create_engine(DB_URL)
