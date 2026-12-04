@@ -6,11 +6,14 @@ prédisent l'ordre réel), le retrait des courses sans cote complète, le split
 temporel et la métrique delta NDCG.
 """
 
+import importlib.util
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from training.train import (
+    _coerce_categoricals,
     ablation_cols,
     build_group,
     delta_ndcg,
@@ -19,6 +22,7 @@ from training.train import (
     odds_baseline_ndcg,
     run_benchmark,
     split_temporal,
+    train_ranker,
 )
 
 
@@ -239,3 +243,77 @@ def test_run_benchmark_degrades_when_algo_unavailable():
     assert set(bench.index) == {"lgbm", "catboost"}
     assert bench.loc["catboost", "status"] == "unavailable"
     assert bench.loc["lgbm", "status"] == "ok"
+
+
+def test_train_ranker_dispatches_on_algo_type():
+    """``train_ranker`` doit construire le bon estimateur selon ``algo``."""
+    import lightgbm as lgb
+
+    df = _benchmark_df()
+    train_df, _, _ = split_temporal(df)
+    feature_cols = ["horse_avg_finish_last3", "participant_num_pmu"]
+    cat_cols = ["participant_num_pmu"]
+    X_train, _ = _coerce_categoricals(train_df[feature_cols], train_df[feature_cols], cat_cols)
+    y_train = train_df["relevance_score"]
+    g_train = build_group(train_df)
+
+    model_lgbm = train_ranker(X_train, y_train, g_train, algo="lgbm",
+                              categorical_cols=cat_cols)
+    assert isinstance(model_lgbm, lgb.LGBMRanker)
+
+    # Plackett-Luce = LGBMRanker pairwise (même estimateur, objectif d'ordre).
+    model_pl = train_ranker(X_train, y_train, g_train, algo="plackett-luce",
+                            categorical_cols=cat_cols)
+    assert isinstance(model_pl, lgb.LGBMRanker)
+
+    # CatBoost absent de l'env → erreur claire (la dégradation propre est gérée
+    # par run_benchmark, pas par train_ranker).
+    if importlib.util.find_spec("catboost") is None:
+        with pytest.raises(ImportError):
+            train_ranker(X_train, y_train, g_train, algo="catboost",
+                         categorical_cols=cat_cols)
+
+    # Algo inconnu → ValueError.
+    with pytest.raises(ValueError):
+        train_ranker(X_train, y_train, g_train, algo="inconnu",
+                     categorical_cols=cat_cols)
+
+
+def test_coerce_categoricals_shares_mapping_across_splits():
+    """train et test avec catégories DIFFÉRENTES doivent partager le mapping.
+
+    Sans mapping partagé, les ``.cat.codes`` diffèrent et LightGBM prédit faux.
+    On vérifie que le code d'une catégorie de test correspond au code de la même
+    catégorie vue côté train (catégories disjointes ici).
+    """
+    train_df = pd.DataFrame({
+        "race_id": ["A", "A"],
+        "course_date": ["2025-06-01", "2025-06-01"],
+        "relevance_score": [5, 4],
+        "participant_driver": ["durand", "dupont"],  # catégories train
+        "horse_avg_finish_last3": [1.0, 2.0],
+    })
+    test_df = pd.DataFrame({
+        "race_id": ["B", "B"],
+        "course_date": ["2026-09-01", "2026-09-01"],
+        "relevance_score": [5, 4],
+        "participant_driver": ["martin", "durand"],  # "martin" absent du train
+        "horse_avg_finish_last3": [1.5, 2.5],
+    })
+    feature_cols = ["participant_driver", "horse_avg_finish_last3"]
+
+    X_train, X_test = _coerce_categoricals(
+        train_df[feature_cols], test_df[feature_cols], ["participant_driver"])
+
+    # Catégories partagées : le mapping est commun (mêmes catgories listées).
+    assert list(X_train["participant_driver"].cat.categories) == \
+        list(X_test["participant_driver"].cat.categories)
+    # "durand" (vu des deux côtés) a le MÊME code dans train et test.
+    cats = list(X_train["participant_driver"].cat.categories)
+    code_durand = cats.index("durand")
+    train_codes = dict(zip(X_train["participant_driver"], X_train["participant_driver"].cat.codes))
+    test_codes = dict(zip(X_test["participant_driver"], X_test["participant_driver"].cat.codes))
+    assert train_codes["durand"] == code_durand
+    assert test_codes["durand"] == code_durand
+    # "martin" (test only) reçoit un code valide dans le mapping partagé.
+    assert test_codes["martin"] == cats.index("martin")

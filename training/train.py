@@ -190,29 +190,80 @@ def ablation_cols(feature_cols) -> list:
 
 
 def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
-    """Entraîne un LGBMRanker et renvoie le modèle ajusté.
+    """Entraîne un ranker et renvoie le modèle ajusté.
 
-    ``algo`` est le composant interchangeable évalué par le harnais delta-NDCG.
+    ``algo`` est le composant interchangeable évalué par le harnais delta-NDCG :
+
+    - ``lgbm``           → ``lightgbm.LGBMRanker`` (défaut)
+    - ``catboost``       → ``catboost.CatBoostRanker`` (YetiRank)
+    - ``plackett-luce``  → ``lightgbm.LGBMRanker`` en mode pairwise
+      (Plackett-Luce / classifieur de paires)
+
+    Lève une erreur claire si le package requis n'est pas installé. La
+    dégradation propre du benchmark (marquer « unavailable ») reste gérée en
+    amont par ``run_benchmark`` via ``_available_algo``.
     """
-    import lightgbm as lgb
-
     categorical_cols = list(categorical_cols or [])
-    model = lgb.LGBMRanker(**_LGBM_PARAMS)
-    model.fit(
-        X,
-        y,
-        group=group,
-        categorical_feature=categorical_cols or "auto",
-    )
+    fit_kwargs = dict(group=group)
+
+    if algo == "lgbm":
+        import lightgbm as lgb
+        model = lgb.LGBMRanker(**_LGBM_PARAMS)
+        fit_kwargs["categorical_feature"] = categorical_cols or "auto"
+    elif algo == "catboost":
+        try:
+            from catboost import CatBoostRanker
+        except ImportError as exc:  # pragma: no cover - dépend de l'env
+            raise ImportError(
+                "algo='catboost' requiert le package 'catboost' "
+                "(non installé). Installez-le ou retirez 'catboost' du "
+                "benchmark."
+            ) from exc
+        model = CatBoostRanker(
+            iterations=_LGBM_PARAMS["n_estimators"],
+            learning_rate=_LGBM_PARAMS["learning_rate"],
+            depth=_LGBM_PARAMS["max_depth"],
+            loss_function="YetiRank",
+            random_seed=_LGBM_PARAMS["random_state"],
+            verbose=False,
+            cat_features=categorical_cols or None,
+        )
+    elif algo in ("plackett-luce", "plackett_luce", "pl"):
+        # Plackett-Luce = modèle d'ordre par paires (pairwise).
+        import lightgbm as lgb
+        params = dict(_LGBM_PARAMS)
+        params["objective"] = "lambdarank"
+        model = lgb.LGBMRanker(**params)
+        fit_kwargs["categorical_feature"] = categorical_cols or "auto"
+    else:
+        raise ValueError(
+            f"algo inconnu: {algo!r} (attendu 'lgbm', 'catboost' ou "
+            "'plackett-luce')."
+        )
+
+    model.fit(X, y, **fit_kwargs)
     return model
 
 
-def _coerce_categoricals(df, categorical_cols) -> pd.DataFrame:
-    df = df.copy()
-    for col in categorical_cols:
-        if col in df.columns:
-            df[col] = df[col].astype("category")
-    return df
+def _coerce_categoricals(train_df, test_df, categorical_cols):
+    """Cast les catégorielles de train ET test via un mapping PARTAGÉ.
+
+    Concatène train+test, caste UNE seule fois en ``category`` puis re-sépare,
+    afin que les ``.cat.codes`` (entiers consommés par LightGBM) soient alignés
+    entre les deux DataFrames. Sans cela, des ensembles de catégories différents
+    entre train et test produiraient des codes divergents et des prédictions
+    systématiquement fausses.
+    """
+    cols = [c for c in categorical_cols if c in train_df.columns]
+    n_train = len(train_df)
+    combined = pd.concat(
+        [train_df.reset_index(drop=True), test_df.reset_index(drop=True)],
+        axis=0, ignore_index=True)
+    for col in cols:
+        combined[col] = combined[col].astype("category")
+    X_train = combined.iloc[:n_train].copy()
+    X_test = combined.iloc[n_train:].copy()
+    return X_train, X_test
 
 
 def _available_algo(algo: str) -> bool:
@@ -232,8 +283,8 @@ def _available_algo(algo: str) -> bool:
 def _fit_predict_scores(train_df, test_df, feature_cols, categorical_cols, algo):
     """Fit un ranker sur ``train_df`` et renvoie (scores_test, model)."""
     cat_cols = [c for c in categorical_cols if c in feature_cols]
-    X_train = _coerce_categoricals(train_df[feature_cols], cat_cols)
-    X_test = _coerce_categoricals(test_df[feature_cols], cat_cols)
+    X_train, X_test = _coerce_categoricals(
+        train_df[feature_cols], test_df[feature_cols], cat_cols)
     y_train = train_df[TARGET_COL]
     g_train = build_group(train_df)
 
