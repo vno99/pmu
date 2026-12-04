@@ -257,6 +257,38 @@ race_relative as (
             - avg(coalesce(participant_cote_directe, participant_cote_reference)::numeric) over (partition by race_id) as rel_odds_vs_race
 
     from engineered e
+),
+
+-- Features marché (Task 2, §5.2) : probabilité implicite avec overround retiré
+-- et déviations forme vs marché. La cote retenue est coalesce(directe, référence) ;
+-- une cote manquante est traitée comme « inf » (probabilité implicite nulle) via
+-- un numérateur 0, ce qui laisse la somme de la course inchangée.
+market as (
+    select
+        r.*,
+
+        (case when coalesce(participant_cote_directe, participant_cote_reference) > 0
+              then 1.0 / coalesce(participant_cote_directe, participant_cote_reference)::numeric
+              else 0 end)
+            / nullif(sum(
+                case when coalesce(participant_cote_directe, participant_cote_reference) > 0
+                     then 1.0 / coalesce(participant_cote_directe, participant_cote_reference)::numeric
+                     else 0 end
+            ) over (partition by race_id), 0) as market_implied_prob,
+
+        rank() over (
+            partition by race_id
+            order by (case when coalesce(participant_cote_directe, participant_cote_reference) > 0
+                          then 1.0 / coalesce(participant_cote_directe, participant_cote_reference)::numeric
+                          else 0 end) desc
+        )::int as market_rank,
+
+        rank() over (
+            partition by race_id
+            order by coalesce(horse_avg_finish_last3, horse_avg_finish_last5) asc nulls last
+        )::int as form_rank
+
+    from race_relative r
 )
 
 select
@@ -342,9 +374,16 @@ select
     race_avg_odds,
     rel_age_vs_race,
     rel_declared_winrate_vs_race,
-    rel_odds_vs_race
+    rel_odds_vs_race,
 
-from race_relative
+    -- Features marché et déviations (Task 2)
+    market_implied_prob,
+    form_rank,
+    market_rank,
+    (market_implied_prob - coalesce(participant_taux_victoire, 0)::numeric) as delta_implied_prob_vs_winrate,
+    (form_rank - market_rank)::int as form_minus_market_rank
+
+from market
 -- La sortie ne conserve que le jour J : le lookback L ne sert qu'à alimenter
 -- correctement les fenêtres glissantes (chantier 4).
 {% if current_date is not none %}

@@ -1,0 +1,184 @@
+version: 2
+
+models:
+  - name: feature_store_horse_ranking_v3
+    description: "Table de features complète pour le modèle de ranking (V3 avec historiques et musique)"
+    config:
+      contract:
+        enforced: true
+    
+    # Déclaration propre de la clé primaire composite
+    constraints:
+      - type: primary_key
+        columns: [race_id, horse_id]
+
+    columns:
+      # Clés primaires
+      - name: race_id
+        data_type: varchar
+      - name: horse_id
+        data_type: varchar
+
+      # Dates et temps
+      - name: course_date
+        data_type: date
+      - name: course_heure_depart_ts
+        data_type: timestamptz
+
+      # Dimensions Course
+      - name: course_discipline
+        data_type: varchar
+      - name: course_distance
+        data_type: integer
+      - name: course_distance_unit
+        data_type: varchar
+      - name: course_corde
+        data_type: varchar
+      - name: course_parcours
+        data_type: varchar
+      - name: course_conditions
+        data_type: varchar
+      - name: course_nb_declares_partants
+        data_type: integer
+
+      # Dimensions Participant
+      - name: participant_num_pmu
+        data_type: integer
+      - name: participant_nom
+        data_type: varchar
+      - name: participant_sexe
+        data_type: varchar
+      - name: participant_race
+        data_type: varchar
+      - name: participant_nom_pere_normalized
+        data_type: varchar
+      - name: participant_nom_mere_normalized
+        data_type: varchar
+      - name: participant_age
+        data_type: integer
+      - name: participant_entraineur
+        data_type: varchar
+      - name: participant_driver
+        data_type: varchar
+      - name: participant_driver_change
+        data_type: boolean
+      - name: participant_deferre
+        data_type: varchar
+      - name: participant_oeilleres
+        data_type: varchar
+      - name: participant_musique
+        data_type: varchar
+
+      # Statistiques basiques PMU
+      - name: participant_nombre_courses
+        data_type: integer
+      - name: participant_nombre_victoires
+        data_type: integer
+      - name: participant_nombre_places
+        data_type: integer
+      - name: participant_nombre_places_second
+        data_type: integer
+      - name: participant_nombre_places_troisieme
+        data_type: integer
+      - name: participant_taux_victoire
+        data_type: numeric(24, 20)
+      - name: participant_taux_place
+        data_type: numeric(24, 20)
+
+      # Cotes et résultats
+      - name: participant_cote_directe
+        data_type: numeric(24, 20)
+      - name: participant_cote_reference
+        data_type: numeric(24, 20)
+      - name: participant_est_favori
+        data_type: boolean
+      - name: participant_ordre_arrivee
+        data_type: integer
+      - name: is_gagnant
+        data_type: boolean
+      - name: is_top_3
+        data_type: boolean
+      - name: relevance_score
+        data_type: integer
+
+      # Features V3 : Musique parsée
+      - name: music_victoires_last10
+        data_type: numeric(2, 0)
+      - name: music_2nd_last10
+        data_type: numeric(2, 0)
+      - name: music_3rd_last10
+        data_type: numeric(2, 0)
+      - name: music_top3_last10
+        data_type: numeric(2, 0)
+      - name: music_top5_last10
+        data_type: numeric(2, 0)
+      - name: music_top3_rate_last10
+        data_type: numeric(24, 20)
+      - name: music_nb_perfs
+        data_type: numeric(2, 0)
+      - name: music_nb_bad_last10
+        data_type: numeric(2, 0)
+      - name: music_last_perf
+        data_type: numeric
+      - name: music_regularity_std
+        data_type: numeric(24, 20)
+
+      # Features Historiques (Fenêtres glissantes)
+      - name: horse_prev_races_calc
+        data_type: bigint
+      - name: horse_avg_finish_last3
+        data_type: numeric
+      - name: horse_avg_finish_last5
+        data_type: numeric
+      - name: horse_best_finish_before
+        data_type: integer
+      - name: horse_top3_rate_last5
+        data_type: numeric
+      - name: horse_last_finish
+        data_type: integer
+      - name: days_since_last_race
+        data_type: integer
+      - name: delta_distance
+        data_type: integer
+      - name: same_discipline_as_last
+        data_type: integer
+      - name: driver_prev_rides_calc
+        data_type: bigint
+      - name: driver_win_rate_last20
+        data_type: numeric(24, 20)
+      - name: driver_top3_rate_last20
+        data_type: numeric(24, 20)
+      - name: trainer_prev_runners_calc
+        data_type: bigint
+      - name: trainer_win_rate_last20
+        data_type: numeric(24, 20)
+      - name: trainer_top3_rate_last20
+        data_type: numeric(24, 20)
+
+      # Features Relatives à la course
+      - name: race_avg_age
+        data_type: numeric(24, 20)
+      - name: race_avg_winrate_declared
+        data_type: numeric(24, 20)
+      - name: race_avg_recent_finish
+        data_type: numeric(24, 20)
+      - name: race_avg_odds
+        data_type: numeric(24, 20)
+      - name: rel_age_vs_race
+        data_type: numeric(24, 20)
+      - name: rel_declared_winrate_vs_race
+        data_type: numeric(24, 20)
+      - name: rel_odds_vs_race
+        data_type: numeric(24, 20)
+
+      # Features marché et déviations (Task 2)
+      - name: market_implied_prob
+        data_type: numeric
+      - name: form_rank
+        data_type: integer
+      - name: market_rank
+        data_type: integer
+      - name: delta_implied_prob_vs_winrate
+        data_type: numeric
+      - name: form_minus_market_rank
+        data_type: integer
