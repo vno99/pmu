@@ -13,7 +13,10 @@ import pandas as pd
 import pytest
 
 from training.train import (
+    _build_feature_cols,
     _coerce_categoricals,
+    _fit_predict_scores,
+    _available_algo,
     ablation_cols,
     build_group,
     delta_ndcg,
@@ -317,3 +320,109 @@ def test_coerce_categoricals_shares_mapping_across_splits():
     assert test_codes["durand"] == code_durand
     # "martin" (test only) reçoit un code valide dans le mapping partagé.
     assert test_codes["martin"] == cats.index("martin")
+
+
+# ---------------------------------------------------------------------------
+# Early stopping (valid_df consommé, best_iteration_ utilisé)
+# ---------------------------------------------------------------------------
+
+def test_train_ranker_early_stopping_uses_valid():
+    """Avec ``valid``, l'early stopping est branché et best_iteration_ est borné.
+
+    On vérifie que le modèle a un ``best_iteration_`` fini, strictement inférieur
+    au plafond ``n_estimators`` (2000) : preuve que ``valid`` a bien été consommé
+    par ``eval_set`` et que le fit s'est arrêté avant la fin.
+    """
+    import lightgbm as lgb
+
+    df = _benchmark_df()
+    train_df, valid_df, _ = split_temporal(df)
+    feature_cols = ["horse_avg_finish_last3", "participant_num_pmu"]
+    cat_cols = ["participant_num_pmu"]
+
+    # Mapping partagé train/valid.
+    combined = pd.concat(
+        [train_df[feature_cols].reset_index(drop=True),
+         valid_df[feature_cols].reset_index(drop=True)],
+        axis=0, ignore_index=True)
+    for col in cat_cols:
+        combined[col] = combined[col].astype("category")
+    n_train = len(train_df)
+    X_train = combined.iloc[:n_train].copy()
+    X_valid = combined.iloc[n_train:].copy()
+    y_train = train_df["relevance_score"]
+    y_valid = valid_df["relevance_score"]
+    g_train = build_group(train_df)
+    g_valid = build_group(valid_df)
+
+    model = train_ranker(
+        X_train, y_train, g_train, algo="lgbm", categorical_cols=cat_cols,
+        valid=(X_valid, y_valid, g_valid))
+
+    assert isinstance(model, lgb.LGBMRanker)
+    assert model.best_iteration_ is not None
+    # L'early stopping a borné l'entraînement avant le plafond de 2000.
+    assert model.best_iteration_ < 2000
+
+
+def test_fit_predict_scores_consumes_valid_and_uses_best_iteration():
+    """``_fit_predict_scores`` doit consommer ``valid_df`` (best_iteration_ posé).
+
+    Sans ``valid_df``, ``best_iteration_`` reste None (fit complet) ; avec, il est
+    renseigné et le predict passe par ``num_iteration=best_iteration_``.
+    """
+    df = _benchmark_df()
+    train_df, valid_df, test_df = split_temporal(df)
+    test_df = filter_complete_odds(test_df)
+    feature_cols, cat_cols = _build_feature_cols(df)
+
+    # Sans valid → pas d'early stopping : best_iteration_ n'est pas un entier
+    # d'arrêt positif (LightGBM renvoie 0 / None hors early stopping).
+    _, model_full = _fit_predict_scores(
+        train_df, test_df, feature_cols, cat_cols, "lgbm", valid_df=None)
+    assert not getattr(model_full, "best_iteration_", None)
+
+    # Avec valid → early stopping, best_iteration_ renseigné et < plafond.
+    scores, model_es = _fit_predict_scores(
+        train_df, test_df, feature_cols, cat_cols, "lgbm", valid_df=valid_df)
+    assert model_es.best_iteration_
+    assert model_es.best_iteration_ < 2000
+    assert len(scores) == len(test_df)
+
+
+# ---------------------------------------------------------------------------
+# _build_feature_cols : parité benchmark <-> export
+# ---------------------------------------------------------------------------
+
+def test_build_feature_cols_matches_benchmark_and_export():
+    """``_build_feature_cols`` est l'autorité unique : benchmark et export l'emploient.
+
+    On vérifie que les feature_cols produites sont stables et que le cat_cols est
+    bien inclus dans feature_cols (contrat exporté dans model_features.json).
+    """
+    df = _benchmark_df()
+
+    feature_cols, cat_cols = _build_feature_cols(df)
+
+    # Toutes les catégorielles présentes sont dans feature_cols.
+    assert set(cat_cols).issubset(set(feature_cols))
+    # Les features orthogonales et marché sont incluses (jeu complet).
+    assert "horse_avg_finish_last3" in feature_cols
+    assert "market_implied_prob" in feature_cols
+    # Aucune colonne technique (cible / identifiants / dates) n'est incluse.
+    for forbidden in ("relevance_score", "race_id", "horse_id", "course_date",
+                      "participant_ordre_arrivee", "pred_score"):
+        assert forbidden not in feature_cols
+    # Appel idempotent (même résultat que le benchmark).
+    fc2, cc2 = _build_feature_cols(df)
+    assert feature_cols == fc2
+    assert cat_cols == cc2
+
+
+def test_available_algo_plackett_luce_uses_lightgbm():
+    """Le gate plackett-luce suit lightgbm (même estimateur), pas 'lambdarank'."""
+    import importlib.util
+
+    expected = importlib.util.find_spec("lightgbm") is not None
+    assert _available_algo("plackett-luce") is expected
+    assert _available_algo("pl") is expected

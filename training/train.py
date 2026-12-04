@@ -189,7 +189,7 @@ def ablation_cols(feature_cols) -> list:
     return [c for c in feature_cols if not _is_market_feature(c)]
 
 
-def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
+def train_ranker(X, y, group, algo="lgbm", categorical_cols=None, valid=None):
     """Entraîne un ranker et renvoie le modèle ajusté.
 
     ``algo`` est le composant interchangeable évalué par le harnais delta-NDCG :
@@ -198,6 +198,14 @@ def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
     - ``catboost``       → ``catboost.CatBoostRanker`` (YetiRank)
     - ``plackett-luce``  → ``lightgbm.LGBMRanker`` en mode pairwise
       (Plackett-Luce / classifieur de paires)
+
+    ``valid`` (optionnel) est un tuple ``(X_valid, y_valid, group_valid)``. S'il
+    est fourni, l'early stopping est branché sur ce jeu de validation
+    (``eval_set``/``eval_group`` + callback ``early_stopping``) : ``n_estimators``
+    n'est alors qu'un plafond et ``model.best_iteration_`` borne les itérations
+    réellement utilisées. Sans ``valid``, le fit utilise le nombre complet
+    d'itérations. Les algos sans early stopping natif (CatBoost) ignorent
+    ``valid`` proprement (fit complet, pas de crash).
 
     Lève une erreur claire si le package requis n'est pas installé. La
     dégradation propre du benchmark (marquer « unavailable ») reste gérée en
@@ -228,6 +236,8 @@ def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
             verbose=False,
             cat_features=categorical_cols or None,
         )
+        # CatBoost n'expose pas l'early stopping via l'API sklearn de la même
+        # façon : on ignore ``valid`` proprement (fit complet).
     elif algo in ("plackett-luce", "plackett_luce", "pl"):
         # Plackett-Luce = modèle d'ordre par paires (pairwise).
         import lightgbm as lgb
@@ -240,6 +250,15 @@ def train_ranker(X, y, group, algo="lgbm", categorical_cols=None):
             f"algo inconnu: {algo!r} (attendu 'lgbm', 'catboost' ou "
             "'plackett-luce')."
         )
+
+    # Early stopping branché UNIQUEMENT pour les algos LightGBM (lgbm /
+    # plackett-luce) et UNIQUEMENT si un jeu de validation est fourni.
+    uses_lgbm = algo in ("lgbm", "plackett-luce", "plackett_luce", "pl")
+    if valid is not None and uses_lgbm:
+        X_valid, y_valid, g_valid = valid
+        fit_kwargs["eval_set"] = [(X_valid, y_valid)]
+        fit_kwargs["eval_group"] = [g_valid]
+        fit_kwargs["callbacks"] = [lgb.early_stopping(stopping_rounds=150)]
 
     model.fit(X, y, **fit_kwargs)
     return model
@@ -275,22 +294,80 @@ def _available_algo(algo: str) -> bool:
     if algo == "catboost":
         return importlib.util.find_spec("catboost") is not None
     if algo in ("plackett-luce", "plackett_luce", "pl"):
-        # Aucun package PL canonique requis : on tente l'import, sinon indispo.
-        return importlib.util.find_spec("lambdarank") is not None
+        # Plackett-Luce est implémenté via lightgbm.LGBMRanker (pairwise) :
+        # même prérequis que lgbm, pas de package « lambdarank » séparé.
+        return importlib.util.find_spec("lightgbm") is not None
     return False
 
 
-def _fit_predict_scores(train_df, test_df, feature_cols, categorical_cols, algo):
-    """Fit un ranker sur ``train_df`` et renvoie (scores_test, model)."""
+def _build_feature_cols(df):
+    """Construit ``(feature_cols, cat_cols)`` de façon UNIQUE.
+
+    Point d'autorité partagé par ``run_benchmark`` et ``_main`` : garantit que
+    le delta exporté dans MLflow repose EXACTEMENT sur les mêmes features que
+    le benchmark (pas de dérive entre les deux blocs).
+
+    - catégorielles = ``CATEGORICAL_COLS`` présentes dans ``df`` ;
+    - numériques = toutes les colonnes restantes, non techniques (hors cible /
+      identifiants / dates / marqueurs de résultat / score modèle) et de dtype
+      numérique.
+    """
+    available = set(df.columns)
+    cat_cols = [c for c in CATEGORICAL_COLS if c in available]
+    _exclude = set(CATEGORICAL_COLS) | {
+        TARGET_COL, "race_id", "horse_id", "course_date",
+        "course_heure_depart_ts", "participant_ordre_arrivee",
+        "is_gagnant", "is_top_3", "participant_nom", "participant_musique",
+        MODEL_SCORE_COL,
+    }
+    numeric_cols = [
+        c for c in df.columns
+        if c not in _exclude and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    feature_cols = cat_cols + numeric_cols
+    return feature_cols, cat_cols
+
+
+def _fit_predict_scores(train_df, test_df, feature_cols, categorical_cols, algo,
+                        valid_df=None):
+    """Fit un ranker sur ``train_df`` et renvoie (scores_test, model).
+
+    Si ``valid_df`` est fourni (non vide), il alimente l'early stopping : le fit
+    s'arrête sur ``best_iteration_`` et le predict n'utilise que ces itérations.
+    Sinon fit complet (toutes les ``n_estimators`` itérations).
+    """
     cat_cols = [c for c in categorical_cols if c in feature_cols]
-    X_train, X_test = _coerce_categoricals(
-        train_df[feature_cols], test_df[feature_cols], cat_cols)
+
+    # Mapping catégoriel PARTAGÉ train/valid/test (codes alignés côté LightGBM).
+    parts = [train_df[feature_cols], test_df[feature_cols]]
+    if valid_df is not None and len(valid_df) > 0:
+        parts.append(valid_df[feature_cols])
+    combined = pd.concat(
+        [p.reset_index(drop=True) for p in parts], axis=0, ignore_index=True)
+    for col in cat_cols:
+        combined[col] = combined[col].astype("category")
+    n_train, n_test = len(train_df), len(test_df)
+    X_train = combined.iloc[:n_train].copy()
+    X_test = combined.iloc[n_train:n_train + n_test].copy()
+    X_valid = (combined.iloc[n_train + n_test:].copy()
+               if valid_df is not None and len(valid_df) > 0 else None)
+
     y_train = train_df[TARGET_COL]
     g_train = build_group(train_df)
 
+    valid = None
+    if X_valid is not None:
+        valid = (X_valid, valid_df[TARGET_COL], build_group(valid_df))
+
     model = train_ranker(X_train, y_train, g_train, algo=algo,
-                         categorical_cols=cat_cols)
-    scores = model.predict(X_test)
+                         categorical_cols=cat_cols, valid=valid)
+    # best_iteration_ n'est un entier d'arrêt positif QUE si l'early stopping a
+    # été branché (0/None sinon → predict utilise toutes les itérations).
+    best_iteration = getattr(model, "best_iteration_", None)
+    if best_iteration:
+        scores = model.predict(X_test, num_iteration=best_iteration)
+    else:
+        scores = model.predict(X_test)
     return scores, model
 
 
@@ -315,22 +392,8 @@ def run_benchmark(df, algos=("lgbm", "catboost", "plackett-luce")) -> pd.DataFra
     # Restreint le test aux courses à cotes complètes (population du delta).
     test_df = filter_complete_odds(test_df)
 
-    available = set(df.columns)
-    feature_cols = [c for c in CATEGORICAL_COLS if c in available]
-    # Features numériques = toutes les colonnes restantes non catégorielles et
-    # non techniques (hors cible / identifiants / dates / marqueurs de résultat).
-    _exclude = set(CATEGORICAL_COLS) | {
-        TARGET_COL, "race_id", "horse_id", "course_date",
-        "course_heure_depart_ts", "participant_ordre_arrivee",
-        "is_gagnant", "is_top_3", "participant_nom", "participant_musique",
-        MODEL_SCORE_COL,
-    }
-    numeric_cols = [
-        c for c in df.columns
-        if c not in _exclude and pd.api.types.is_numeric_dtype(df[c])
-    ]
-    feature_cols = feature_cols + numeric_cols
-    cat_cols = [c for c in CATEGORICAL_COLS if c in feature_cols]
+    # Point d'autorité unique : le MÊME jeu de features que l'export MLflow.
+    feature_cols, cat_cols = _build_feature_cols(df)
 
     baseline_ndcg_1 = odds_baseline_ndcg(test_df, 1)
     ablation_feature_cols = ablation_cols(feature_cols)
@@ -346,17 +409,18 @@ def run_benchmark(df, algos=("lgbm", "catboost", "plackett-luce")) -> pd.DataFra
             })
             continue
 
-        # Bras complet (toutes features).
+        # Bras complet (toutes features) — early stopping sur valid_df.
         scores, _ = _fit_predict_scores(
-            train_df, test_df, feature_cols, cat_cols, algo)
+            train_df, test_df, feature_cols, cat_cols, algo, valid_df=valid_df)
         scored = _score_test(test_df, scores)
         ndcg_1 = model_ndcg(scored, MODEL_SCORE_COL, 1)
         delta_1 = ndcg_1 - baseline_ndcg_1
 
-        # Bras ablation (sans features marché).
+        # Bras ablation (sans features marché) — early stopping sur valid_df.
         ab_scores, _ = _fit_predict_scores(
             train_df, test_df, ablation_feature_cols,
-            [c for c in cat_cols if c in ablation_feature_cols], algo)
+            [c for c in cat_cols if c in ablation_feature_cols], algo,
+            valid_df=valid_df)
         ab_scored = _score_test(test_df, ab_scores)
         ab_ndcg_1 = model_ndcg(ab_scored, MODEL_SCORE_COL, 1)
         ab_delta_1 = ab_ndcg_1 - baseline_ndcg_1
@@ -447,22 +511,11 @@ def _main():
     train_df, valid_df, test_df = split_temporal(df)
     test_df = filter_complete_odds(test_df)
 
-    available = set(df.columns)
-    cat_cols = [c for c in CATEGORICAL_COLS if c in available]
-    _exclude = set(CATEGORICAL_COLS) | {
-        TARGET_COL, "race_id", "horse_id", "course_date",
-        "course_heure_depart_ts", "participant_ordre_arrivee",
-        "is_gagnant", "is_top_3", "participant_nom", "participant_musique",
-        MODEL_SCORE_COL,
-    }
-    numeric_cols = [
-        c for c in df.columns
-        if c not in _exclude and pd.api.types.is_numeric_dtype(df[c])
-    ]
-    feature_cols = cat_cols + numeric_cols
+    # Même point d'autorité que le benchmark (delta exporté == delta benchmark).
+    feature_cols, cat_cols = _build_feature_cols(df)
 
     scores, model = _fit_predict_scores(
-        train_df, test_df, feature_cols, cat_cols, best_algo)
+        train_df, test_df, feature_cols, cat_cols, best_algo, valid_df=valid_df)
     scored = _score_test(test_df, scores)
     baseline = odds_baseline_ndcg(test_df, 1)
     metrics = {
