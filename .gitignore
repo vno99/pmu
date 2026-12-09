@@ -217,3 +217,9 @@ training/metrics_ranker_*.csv
 training/feature_importance_ranker_*.csv
 training/top20_importance*.csv
 
+# Ancienne version dépréciée du feature store (v3 fait foi) — fichier local uniquement, non versionné
+dbt/pmu/models/marts/feature_store_horse_ranking_v1.sql
+
+# Documents de travail Superpowers (plans/specs éphémères) — non versionnés
+docs/superpowers/
+
